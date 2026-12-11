@@ -1,37 +1,39 @@
 # LidSleep
 
-LidSleep 是一个常驻 macOS 菜单栏的合盖睡眠开关。适用于 macOS 13 及以上版本。
+[简体中文](README.zh-CN.md)
 
-![LidSleep 菜单栏面板，包含充电器和电池供电时的防休眠开关，以及合盖锁屏开关](docs/screenshots/menu-bar.png)
+LidSleep is a macOS menu bar utility that controls what happens when you close your MacBook lid. It requires macOS 13 or later.
 
-点击菜单栏的月亮图标打开面板。图中显示 Mac 正接通充电器，两种供电模式都设为合盖后继续运行。
+![LidSleep menu bar panel showing separate prevent-sleep switches for charger and battery power, plus a lock-on-close switch](docs/screenshots/menu-bar.png)
 
-## 系统设置里没有的合盖选项
+Click the moon icon in the menu bar to open the panel. In the screenshot, the Mac is plugged in and both power modes are set to keep it awake with the lid closed.
 
-macOS 的「防止自动睡眠」设置针对电脑闲置时的睡眠。LidSleep 补上了两种常用的合盖用法。
+## Lid-close options beyond System Settings
 
-- **插电合盖继续跑任务，拔掉电源后恢复正常合盖睡眠。** 给充电器和电池设置不同的规则，LidSleep 会随供电方式变化自动切换。例如，插电时让 AI 任务、代码构建或下载继续，拔掉充电器后合盖即可按 macOS 的规则睡眠。
-- **合盖锁屏，后台任务继续运行。** 同时开启当前供电模式的「阻止合盖休眠」和「合盖锁屏」，合盖时会锁定会话，打开盖子需要解锁。计算和下载可以在锁屏期间继续。
+The macOS option to prevent automatic sleep applies when your Mac is idle. LidSleep adds two ways to control what happens when you close the lid.
 
-## 使用方式
+- **Keep working with the lid closed on charger power.** Set different rules for charger and battery power, and LidSleep will switch between them automatically. For example, keep AI workloads, builds, or downloads running while plugged in and let macOS handle lid-close sleep normally on battery.
+- **Lock your session while background tasks keep running.** Enable **Prevent lid-close sleep** for the current power source and turn on **Lock on lid close**. Closing the lid locks your session, and you'll need to unlock it when you open the lid again. Computation and downloads can continue while the session is locked.
 
-- 单击菜单栏右侧的月亮图标打开面板，分别设置接通充电器和电池供电时是否阻止合盖休眠。打开开关会阻止合盖休眠。当前电源行显示系统实际状态，另一行显示切换电源后要应用的设置。
-- 需要让 Mac 立即睡眠时，先关闭当前供电模式的「阻止合盖休眠」，再合盖或选择苹果菜单里的「睡眠」。
-- 「合盖锁屏」独立于睡眠设置。开启后，合盖会锁定当前会话，重新开盖需要解锁。若设置为合盖不休眠，后台任务继续运行。关闭后，macOS 的锁屏规则仍适用。此功能要求 LidSleep 保持运行。
-- 右键点击图标可以查看状态或退出。退出应用后，系统保留最后一次生效的设置。保持 LidSleep 运行并完成管理员授权，才能在供电变化时自动应用保存的设置。
+## How to use
 
-阻止合盖休眠使用 macOS 的 `pmset -a disablesleep 1`，会全局禁用系统睡眠，也适用于电池供电。关闭开关会恢复 macOS 的常规睡眠规则，例如外接显示器时的闭盖模式。应用保留各供电模式原有的空闲睡眠计时器。合盖运行任务时应保持通风。
+- Open the panel from the moon icon and choose whether to prevent lid-close sleep on charger and battery power. Turning a switch on prevents sleep. The row for your current power source shows the active system state. The other row shows the setting LidSleep will apply when you switch power sources.
+- To put your Mac to sleep, turn off **Prevent lid-close sleep** for the current power source, then close the lid or choose **Sleep** from the Apple menu.
+- **Lock on lid close** works independently of the sleep switches. Keep LidSleep running to lock your session when you close the lid. With the lock switch off, macOS applies its own lock screen rules.
+- Right-click the menu bar icon to quit. macOS retains the last applied sleep setting after you quit. Keep LidSleep running with administrator authorization to switch sleep settings automatically when the power source changes.
 
-## 构建并运行
+LidSleep uses `pmset -a disablesleep 1` to prevent system sleep, including on battery power. Turning the switch off restores normal macOS sleep behavior, including closed-display mode with an external display. Idle sleep timers stay as configured. Keep the Mac ventilated when running workloads with the lid closed.
 
-安装 Xcode 或 Xcode Command Line Tools 后，在项目目录运行以下命令。应用启动时会通过 macOS 请求管理员授权。授权后可使用面板开关切换。取消或执行失败时，当前供电模式的开关会读回系统实际状态。可在面板底部再次授权。macOS 在授权过期时可能再次提示。应用退出时释放授权。
+## Build and run
+
+Install Xcode or the Xcode Command Line Tools, then run these commands from the project directory. LidSleep requests administrator authorization on launch. If you cancel or a change fails, the switch for the current power source shows the actual system state. You can authorize again at the bottom of the panel. macOS may prompt again when authorization expires. LidSleep releases authorization when it quits.
 
 ```sh
 ./build.sh
 open build/LidSleep.app
 ```
 
-## 打包 DMG
+## Package a DMG
 
 ```sh
 python3 -m venv build/dmg-venv
@@ -40,13 +42,13 @@ python3 -m pip install -r Resources/dmg-requirements.txt
 ./package.sh
 ```
 
-脚本在 `build/` 下生成 `LidSleep-<版本>-universal.dmg`，支持 Apple 芯片和 Intel Mac。打开 DMG 后，按照窗口内的箭头将 LidSleep 拖到 Applications。版本号取自 `Info.plist` 的 `CFBundleShortVersionString`。
+The script creates `build/LidSleep-<version>-universal.dmg` for Apple silicon and Intel Macs. Open the DMG and drag LidSleep into Applications. The version comes from `CFBundleShortVersionString` in `Info.plist`.
 
-公开分发时，可用 Developer ID Application 证书签名，并使用已配置的 `notarytool` 钥匙串配置提交 Apple 公证。脚本会等待公证通过并将票据附加到 DMG。
+For public distribution, sign the app with a Developer ID Application certificate and submit the DMG to Apple using a configured `notarytool` keychain profile. The script waits for approval and staples the ticket to the DMG.
 
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 NOTARY_PROFILE="LidSleep" ./package.sh
 ```
 
-未指定证书时，脚本生成本地签名的测试包。其他 Mac 下载后可能会被 Gatekeeper 拦截。
+Without a signing identity, the script creates an ad hoc signed test package. Gatekeeper may block it on other Macs after downloading.
