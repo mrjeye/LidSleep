@@ -111,7 +111,7 @@ private final class PowerRow {
 }
 
 @MainActor
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let administrator = AdministratorAuthorization()
     private let defaults = UserDefaults.standard
@@ -289,8 +289,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.close()
         } else {
             observePower()
+            if #available(macOS 14, *) {
+                NSApp.activate()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+            }
             panel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
         }
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        panel.contentViewController?.view.window?.makeKey()
     }
 
     @objc private func toggleLidSleep(_ sender: NSSwitch) {
@@ -418,6 +427,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         ] + (powerRows.map(\.view) + [separator, lockHeader, lockHelp]).map {
             $0.widthAnchor.constraint(equalTo: content.widthAnchor)
         })
+        panel.delegate = self
         panel.behavior = .transient
         panel.contentViewController = controller
         panel.contentSize = panelSize
