@@ -78,12 +78,65 @@ private enum PowerSource: String, CaseIterable {
     }
 }
 
+private final class StatusSwitch: NSButton {
+    override var intrinsicContentSize: NSSize { NSSize(width: 54, height: 24) }
+
+    init() {
+        super.init(frame: .zero)
+        setButtonType(.pushOnPushOff)
+        isBordered = false
+        allowsMixedState = true
+        setAccessibilityRole(.checkBox)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override var state: NSControl.StateValue {
+        didSet {
+            guard state != oldValue else { return }
+            needsDisplay = true
+            NSAccessibility.post(element: self, notification: .valueChanged)
+        }
+    }
+
+    override var isEnabled: Bool {
+        didSet { needsDisplay = true }
+    }
+
+    override func accessibilityValue() -> Any? { NSNumber(value: state.rawValue) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // The track represents the setting even when the menu popover is not key.
+        let track = bounds.insetBy(dx: 1, dy: 1)
+        let radius = track.height / 2
+        let isOn = state == .on
+        let fill = isOn ? NSColor.systemBlue : NSColor.quaternaryLabelColor
+        if isOn && !isEnabled {
+            fill.withAlphaComponent(0.55).setFill()
+        } else {
+            fill.setFill()
+        }
+        NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
+
+        let inset: CGFloat = 2
+        let knobWidth = track.width * 0.59
+        let knobX: CGFloat = switch state {
+        case .on: track.maxX - knobWidth - inset
+        case .mixed: track.midX - knobWidth / 2
+        default: track.minX + inset
+        }
+        let knob = NSRect(x: knobX, y: track.minY + inset, width: knobWidth, height: track.height - 2 * inset)
+        NSColor.white.withAlphaComponent(isEnabled ? 0.9 : 0.65).setFill()
+        NSBezierPath(roundedRect: knob, xRadius: knob.height / 2, yRadius: knob.height / 2).fill()
+    }
+}
+
 @MainActor
 private final class PowerRow {
     let title = NSTextField(labelWithString: "")
     let outcome = NSTextField(labelWithString: "")
     let spinner = NSProgressIndicator()
-    let toggle = NSSwitch()
+    let toggle = StatusSwitch()
     let view = NSStackView()
 
     init(source: PowerSource) {
@@ -127,7 +180,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private let panel = NSPopover()
     private let rows = Dictionary(uniqueKeysWithValues: PowerSource.allCases.map { ($0, PowerRow(source: $0)) })
     private let statusLabel = NSTextField(labelWithString: "")
-    private let lockSwitch = NSSwitch()
+    private let lockSwitch = StatusSwitch()
     private let lockStatus = NSTextField(labelWithString: "")
     private let lockPreferenceKey = "lockOnLidClose"
     private var lidClosed: Bool?
@@ -217,7 +270,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
     }
 
-    @objc private func setLidLock(_ sender: NSSwitch) {
+    @objc private func setLidLock(_ sender: StatusSwitch) {
         defaults.set(sender.state == .on, forKey: lockPreferenceKey)
         refreshLockStatus()
     }
@@ -314,7 +367,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         panel.contentViewController?.view.window?.makeKey()
     }
 
-    @objc private func toggleLidSleep(_ sender: NSSwitch) {
+    @objc private func toggleLidSleep(_ sender: StatusSwitch) {
         guard let source = rows.first(where: { $0.value.toggle === sender })?.key else { return }
         let desired = sender.state == .off
         guard !isTerminating, let currentSource = PowerSource.current else {
