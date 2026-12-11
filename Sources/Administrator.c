@@ -1,5 +1,8 @@
 #include "Administrator.h"
 #include <stdio.h>
+#include <dlfcn.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 
 OSStatus SetLidSleepWithAuthorization(AuthorizationRef authorization, bool enabled) {
     char all[] = "-a";
@@ -21,4 +24,27 @@ OSStatus SetLidSleepWithAuthorization(AuthorizationRef authorization, bool enabl
         fclose(output);
     }
     return status;
+}
+
+bool IsClamshellChangeMessage(uint32_t messageType) {
+    return messageType == kIOPMMessageClamshellStateChange;
+}
+
+// macOS does not expose a public API to lock the current user session.
+static void (*ScreenLockFunction(void))(void) {
+    static void *framework;
+    if (framework == NULL) {
+        framework = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login",
+                           RTLD_LOCAL | RTLD_LAZY);
+    }
+    return framework == NULL ? NULL : dlsym(framework, "SACLockScreenImmediate");
+}
+
+bool CanLockScreen(void) {
+    return ScreenLockFunction() != NULL;
+}
+
+void LockScreen(void) {
+    void (*lock)(void) = ScreenLockFunction();
+    if (lock != NULL) lock();
 }

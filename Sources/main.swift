@@ -4,15 +4,18 @@ import IOKit.ps
 import Security
 
 private enum LidSleep {
-    static var enabled: Bool? {
+    static var enabled: Bool? { property("SleepDisabled").map { !$0 } }
+    static var lidClosed: Bool? { property("AppleClamshellState") }
+
+    private static func property(_ name: String) -> Bool? {
         let service = IOServiceGetMatchingService(
             kIOMainPortDefault, IOServiceMatching("IOPMrootDomain")
         )
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
 
-        let value = IORegistryEntryCreateCFProperty(service, "SleepDisabled" as CFString, nil, 0)
-        return (value?.takeRetainedValue() as? Bool).map { !$0 }
+        let value = IORegistryEntryCreateCFProperty(service, name as CFString, nil, 0)
+        return value?.takeRetainedValue() as? Bool
     }
 }
 
@@ -123,6 +126,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let panel = NSPopover()
     private let rows = Dictionary(uniqueKeysWithValues: PowerSource.allCases.map { ($0, PowerRow(source: $0)) })
     private let statusLabel = NSTextField(labelWithString: "")
+    private let lockSwitch = NSSwitch()
+    private let lockPreferenceKey = "lockOnLidClose"
+    private var lidClosed: Bool?
+    private var lidNotificationPort: IONotificationPortRef?
+    private var lidNotifier: io_object_t = 0
     private let authorizeButton = NSButton(title: "授权", target: nil, action: nil)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -130,6 +138,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         button.target = self
         button.action = #selector(handleClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        startLidMonitoring()
         configurePanel()
         observePower()
         requestAuthorization()
@@ -150,6 +159,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         isTerminating = true
         refreshTimer?.invalidate()
+        if lidNotifier != 0 { IOObjectRelease(lidNotifier) }
+        if let lidNotificationPort { IONotificationPortDestroy(lidNotificationPort) }
         if let powerNotifications { CFRunLoopSourceInvalidate(powerNotifications) }
         Task {
             await administrator.release()
@@ -158,7 +169,42 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    private func startLidMonitoring() {
+        lidClosed = LidSleep.lidClosed
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else { return }
+        defer { IOObjectRelease(service) }
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        let result = IOServiceAddInterestNotification(port, service, kIOGeneralInterest, { context, _, message, argument in
+            guard let context, IsClamshellChangeMessage(message) else { return }
+            let closed = UInt(bitPattern: argument) & 1 != 0
+            MainActor.assumeIsolated {
+                Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue().updateLid(closed)
+            }
+        }, Unmanaged.passUnretained(self).toOpaque(), &lidNotifier)
+        guard result == KERN_SUCCESS, let source = IONotificationPortGetRunLoopSource(port) else {
+            if lidNotifier != 0 { IOObjectRelease(lidNotifier); lidNotifier = 0 }
+            IONotificationPortDestroy(port)
+            return
+        }
+        lidNotificationPort = port
+        CFRunLoopAddSource(CFRunLoopGetMain(), source.takeUnretainedValue(), .commonModes)
+    }
+
+    private func updateLid(_ closed: Bool) {
+        let justClosed = closed && lidClosed == false
+        lidClosed = closed
+        if justClosed && !isTerminating && defaults.bool(forKey: lockPreferenceKey) {
+            LockScreen()
+        }
+    }
+
+    @objc private func setLidLock(_ sender: NSSwitch) {
+        defaults.set(sender.state == .on, forKey: lockPreferenceKey)
+    }
+
     @objc private func observePower() {
+        if let closed = LidSleep.lidClosed { updateLid(closed) }
         // Seed both modes from the existing system setting on first launch.
         if let enabled = LidSleep.enabled {
             for source in PowerSource.allCases where preferences[source] == nil {
@@ -294,12 +340,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             row.toggle.target = self
             row.toggle.action = #selector(toggleLidSleep(_:))
         }
-        let content = NSStackView(views: [header] + powerRows.map(\.view) + [footer])
+        let lockTitle = NSTextField(labelWithString: "合盖锁屏")
+        lockTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        let lockSpacer = NSView()
+        lockSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        lockSwitch.target = self
+        lockSwitch.action = #selector(setLidLock(_:))
+        lockSwitch.setAccessibilityLabel("合盖锁屏")
+        lockSwitch.state = defaults.bool(forKey: lockPreferenceKey) ? .on : .off
+        lockSwitch.isEnabled = lidClosed != nil && CanLockScreen()
+        let lockHeader = NSStackView(views: [lockTitle, lockSpacer, lockSwitch])
+        lockHeader.alignment = .centerY
+        let lockHelp = NSTextField(wrappingLabelWithString: lockSwitch.isEnabled
+            ? "开启后，再开盖需要解锁。若上方设为不休眠，后台任务继续运行。关闭后，是否需要解锁由 macOS 决定。"
+            : "此 Mac 暂不支持通过 LidSleep 主动合盖锁屏。")
+        lockHelp.font = .systemFont(ofSize: 12)
+        lockHelp.textColor = .secondaryLabelColor
+        let separator = NSBox()
+        separator.boxType = .separator
+        let content = NSStackView(views: [header] + powerRows.map(\.view) + [footer, separator, lockHeader, lockHelp])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 8
         content.translatesAutoresizingMaskIntoConstraints = false
-        let panelSize = NSSize(width: 308, height: 166)
+        let panelSize = NSSize(width: 308, height: 247)
         let controller = NSViewController()
         controller.view = NSView(frame: NSRect(origin: .zero, size: panelSize))
         controller.view.addSubview(content)
@@ -307,7 +371,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             content.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 12),
             content.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 16),
             content.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -16),
-        ] + powerRows.map { $0.view.widthAnchor.constraint(equalTo: content.widthAnchor) })
+        ] + (powerRows.map(\.view) + [separator, lockHeader, lockHelp]).map {
+            $0.widthAnchor.constraint(equalTo: content.widthAnchor)
+        })
         panel.behavior = .transient
         panel.contentViewController = controller
         panel.contentSize = panelSize
