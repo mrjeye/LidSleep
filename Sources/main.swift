@@ -1,0 +1,356 @@
+import AppKit
+import IOKit
+import IOKit.ps
+import Security
+
+private enum LidSleep {
+    static var enabled: Bool? {
+        let service = IOServiceGetMatchingService(
+            kIOMainPortDefault, IOServiceMatching("IOPMrootDomain")
+        )
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+
+        let value = IORegistryEntryCreateCFProperty(service, "SleepDisabled" as CFString, nil, 0)
+        return (value?.takeRetainedValue() as? Bool).map { !$0 }
+    }
+}
+
+private actor AdministratorAuthorization {
+    private var authorization: AuthorizationRef?
+
+    func request() -> OSStatus {
+        if authorization == nil {
+            let status = AuthorizationCreate(nil, nil, [], &authorization)
+            guard status == errAuthorizationSuccess else { return status }
+        }
+        guard let authorization else { return errAuthorizationInvalidRef }
+
+        return kAuthorizationRightExecute.withCString { name in
+            var item = AuthorizationItem(name: name, valueLength: 0, value: nil, flags: 0)
+            return withUnsafeMutablePointer(to: &item) { itemPointer in
+                var rights = AuthorizationRights(count: 1, items: itemPointer)
+                return AuthorizationCopyRights(authorization, &rights, nil,
+                                               [.interactionAllowed, .extendRights, .preAuthorize], nil)
+            }
+        }
+    }
+
+    func setLidSleep(_ enabled: Bool) -> OSStatus {
+        let status = request()
+        guard status == errAuthorizationSuccess, let authorization else { return status }
+
+        return SetLidSleepWithAuthorization(authorization, enabled)
+    }
+
+    func release() {
+        if let authorization {
+            AuthorizationFree(authorization, [.destroyRights])
+            self.authorization = nil
+        }
+    }
+}
+
+private enum PowerSource: String, CaseIterable {
+    case charger
+    case battery
+
+    var title: String {
+        switch self {
+        case .charger: "接通充电器"
+        case .battery: "电池供电"
+        }
+    }
+
+    var preferenceKey: String { "lidSleep.\(rawValue)" }
+
+    static var current: Self? {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() else { return nil }
+        switch type as String {
+        case kIOPSACPowerValue: return .charger
+        case kIOPSBatteryPowerValue: return .battery
+        default: return nil
+        }
+    }
+}
+
+@MainActor
+private final class PowerRow {
+    let title = NSTextField(labelWithString: "")
+    let outcome = NSTextField(labelWithString: "")
+    let spinner = NSProgressIndicator()
+    let toggle = NSSwitch()
+    let view = NSStackView()
+
+    init(source: PowerSource) {
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        outcome.font = .systemFont(ofSize: 12)
+        outcome.textColor = .secondaryLabelColor
+        let labels = NSStackView(views: [title, outcome])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 3
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.isDisplayedWhenStopped = false
+        spinner.setAccessibilityLabel("正在应用")
+        spinner.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        spinner.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        toggle.setAccessibilityLabel("\(source.title)时合盖睡眠")
+        view.alignment = .centerY
+        for element in [labels, spacer, spinner, toggle] { view.addArrangedSubview(element) }
+    }
+}
+
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let administrator = AdministratorAuthorization()
+    private let defaults = UserDefaults.standard
+    private var hasAuthorization = false
+    private var isAuthorizing = false
+    private var isTerminating = false
+    private var applyingSource: PowerSource?
+    private var powerSource: PowerSource?
+    private var preferences: [PowerSource: Bool] = [:]
+    private var powerNotifications: CFRunLoopSource?
+    private var refreshTimer: Timer?
+    private let panel = NSPopover()
+    private let rows = Dictionary(uniqueKeysWithValues: PowerSource.allCases.map { ($0, PowerRow(source: $0)) })
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let authorizeButton = NSButton(title: "授权", target: nil, action: nil)
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let button = item.button else { return }
+        button.target = self
+        button.action = #selector(handleClick(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        configurePanel()
+        observePower()
+        requestAuthorization()
+        refreshTimer = Timer.scheduledTimer(timeInterval: 2, target: self,
+                                            selector: #selector(observePower), userInfo: nil, repeats: true)
+
+        if let source = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            MainActor.assumeIsolated {
+                Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue().observePower()
+            }
+        }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue() {
+            powerNotifications = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        isTerminating = true
+        refreshTimer?.invalidate()
+        if let powerNotifications { CFRunLoopSourceInvalidate(powerNotifications) }
+        Task {
+            await administrator.release()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    @objc private func observePower() {
+        // Seed both modes from the existing system setting on first launch.
+        if let enabled = LidSleep.enabled {
+            for source in PowerSource.allCases where preferences[source] == nil {
+                let value = defaults.object(forKey: source.preferenceKey) as? Bool ?? enabled
+                save(value, for: source)
+            }
+        }
+        let source = PowerSource.current
+        let changed = source != powerSource
+        powerSource = source
+        refresh()
+        if changed { applyCurrentPreference() }
+    }
+
+    private func save(_ enabled: Bool, for source: PowerSource) {
+        preferences[source] = enabled
+        defaults.set(enabled, forKey: source.preferenceKey)
+    }
+
+    private func refresh() {
+        guard let button = item.button else { return }
+        let enabled = LidSleep.enabled
+        let outcome = enabled.map { $0 ? "现在合盖会睡眠" : "现在合盖不会睡眠" } ?? "无法读取当前睡眠状态"
+        let symbol: String = switch enabled {
+        case true?: "moon.zzz.fill"
+        case false?: "moon.zzz"
+        case nil: "questionmark.circle"
+        }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: outcome)
+        image?.isTemplate = true
+        button.image = image
+        button.toolTip = outcome + " · 单击打开控制面板"
+        button.setAccessibilityLabel(outcome)
+        statusLabel.stringValue = outcome
+        authorizeButton.isHidden = hasAuthorization || isAuthorizing
+
+        for (source, row) in rows {
+            let isCurrent = powerSource == source
+            let saved = preferences[source]
+            row.title.stringValue = source.title + (isCurrent ? "（当前）" : "")
+            row.outcome.stringValue = saved.map { $0 ? "合盖会睡眠" : "合盖不会睡眠" } ?? "暂时无法读取设置"
+            row.toggle.state = saved == true ? .on : .off
+            row.toggle.isEnabled = !isTerminating && saved != nil
+                && (!isCurrent || (hasAuthorization && applyingSource == nil))
+            if applyingSource == source || (isCurrent && isAuthorizing) {
+                row.spinner.startAnimation(nil)
+            } else {
+                row.spinner.stopAnimation(nil)
+            }
+        }
+    }
+
+    @objc private func handleClick(_ sender: NSStatusBarButton) {
+        if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control) == true {
+            let menu = NSMenu()
+            let quit = NSMenuItem(title: "退出 LidSleep", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            quit.target = NSApp
+            menu.addItem(quit)
+            let edge = sender.isFlipped ? sender.bounds.maxY : sender.bounds.minY
+            menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.minX, y: edge), in: sender)
+            return
+        }
+        if panel.isShown {
+            panel.close()
+        } else {
+            observePower()
+            panel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+        }
+    }
+
+    @objc private func toggleLidSleep(_ sender: NSSwitch) {
+        guard let source = rows.first(where: { $0.value.toggle === sender })?.key else { return }
+        save(sender.state == .on, for: source)
+        observePower()
+        applyCurrentPreference()
+    }
+
+    private func applyCurrentPreference() {
+        guard !isTerminating, hasAuthorization, applyingSource == nil,
+              let source = powerSource, let desired = preferences[source],
+              let current = LidSleep.enabled, current != desired else { return }
+        applyingSource = source
+        refresh()
+        Task {
+            let status = await administrator.setLidSleep(desired)
+            if status == errAuthorizationSuccess {
+                for _ in 0..<20 {
+                    if LidSleep.enabled == desired { break }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+            applyingSource = nil
+            if status != errAuthorizationSuccess { hasAuthorization = false }
+            let latestSource = PowerSource.current
+            powerSource = latestSource
+            refresh()
+            guard !isTerminating else { return }
+            if status != errAuthorizationSuccess && status != errAuthorizationCanceled {
+                showError("管理员授权或系统命令执行失败（\(status)）。")
+            } else if status == errAuthorizationSuccess {
+                if latestSource != source || preferences[source] != desired {
+                    applyCurrentPreference()
+                } else if LidSleep.enabled != desired {
+                    showError("系统尚未确认新的睡眠状态。")
+                }
+            }
+        }
+    }
+
+    private func configurePanel() {
+        let icon = NSImageView(image: NSApp.applicationIconImage)
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let title = NSTextField(labelWithString: "合盖睡眠")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+        let header = NSStackView(views: [icon, title])
+        header.alignment = .centerY
+        header.spacing = 8
+
+        authorizeButton.target = self
+        authorizeButton.action = #selector(requestAuthorization)
+        authorizeButton.toolTip = "应用合盖睡眠设置需要管理员授权"
+        authorizeButton.controlSize = .small
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.font = .systemFont(ofSize: 12)
+        let footer = NSStackView(views: [statusLabel, authorizeButton])
+        footer.alignment = .centerY
+        footer.spacing = 8
+
+        let powerRows = PowerSource.allCases.compactMap { rows[$0] }
+        for row in powerRows {
+            row.toggle.target = self
+            row.toggle.action = #selector(toggleLidSleep(_:))
+        }
+        let content = NSStackView(views: [header] + powerRows.map(\.view) + [footer])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 8
+        content.translatesAutoresizingMaskIntoConstraints = false
+        let panelSize = NSSize(width: 308, height: 166)
+        let controller = NSViewController()
+        controller.view = NSView(frame: NSRect(origin: .zero, size: panelSize))
+        controller.view.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: controller.view.topAnchor, constant: 12),
+            content.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor, constant: -16),
+        ] + powerRows.map { $0.view.widthAnchor.constraint(equalTo: content.widthAnchor) })
+        panel.behavior = .transient
+        panel.contentViewController = controller
+        panel.contentSize = panelSize
+    }
+
+    @objc private func requestAuthorization() {
+        guard !isAuthorizing, !isTerminating else { return }
+        isAuthorizing = true
+        refresh()
+        Task {
+            let status = await administrator.request()
+            hasAuthorization = status == errAuthorizationSuccess
+            isAuthorizing = false
+            observePower()
+            applyCurrentPreference()
+            if !isTerminating && status != errAuthorizationSuccess && status != errAuthorizationCanceled {
+                showError("无法获取管理员权限（\(status)）。请在控制面板中重试。")
+            }
+        }
+    }
+
+    private func showError(_ message: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "无法应用合盖睡眠设置"
+        alert.informativeText = message
+        alert.runModal()
+    }
+}
+
+// Keep the lock open for the life of the process, including across copies of the app.
+let lockPath = FileManager.default.temporaryDirectory.appendingPathComponent("local.LidSleep.lock").path
+let instanceLock = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+guard instanceLock >= 0 else { exit(EXIT_FAILURE) }
+guard flock(instanceLock, LOCK_EX | LOCK_NB) == 0 else {
+    let lockError = errno
+    close(instanceLock)
+    exit(lockError == EWOULDBLOCK ? EXIT_SUCCESS : EXIT_FAILURE)
+}
+
+let app = NSApplication.shared
+private let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

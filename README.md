@@ -1,0 +1,38 @@
+# LidSleep
+
+LidSleep 是一个常驻 macOS 菜单栏的合盖睡眠开关。适用于 macOS 13 及以上版本。
+
+- 单击菜单栏右侧的月亮图标打开面板，分别设置接通充电器和电池供电时是否合盖睡眠。面板会标出当前电源，并显示系统正在使用的状态。
+- 需要让 Mac 立即睡眠时，先切换成实心月亮，再合盖或选择苹果菜单里的「睡眠」。
+- 右键点击图标可以查看状态或退出。退出应用后，系统保留最后一次生效的设置。保持 LidSleep 运行并完成管理员授权，才能在供电变化时自动应用保存的设置。
+
+关闭合盖睡眠使用 macOS 的 `pmset -a disablesleep 1`，会全局禁用系统睡眠，也适用于电池供电。重新开启会恢复 macOS 的常规睡眠规则，例如外接显示器时的闭盖模式。应用保留各供电模式原有的空闲睡眠计时器。合盖运行任务时应保持通风。
+
+## 构建并运行
+
+安装 Xcode 或 Xcode Command Line Tools 后，在项目目录运行以下命令。应用启动时会通过 macOS 请求管理员授权。授权后可使用面板开关切换。取消时，可在面板中再次申请。macOS 在授权过期时可能再次提示。应用退出时释放授权。
+
+```sh
+./build.sh
+open build/LidSleep.app
+```
+
+## 打包 DMG
+
+```sh
+python3 -m venv build/dmg-venv
+source build/dmg-venv/bin/activate
+python3 -m pip install -r Resources/dmg-requirements.txt
+./package.sh
+```
+
+脚本在 `build/` 下生成 `LidSleep-<版本>-universal.dmg`，支持 Apple 芯片和 Intel Mac。打开 DMG 后，按照窗口内的箭头将 LidSleep 拖到 Applications。版本号取自 `Info.plist` 的 `CFBundleShortVersionString`。
+
+公开分发时，可用 Developer ID Application 证书签名，并使用已配置的 `notarytool` 钥匙串配置提交 Apple 公证。脚本会等待公证通过并将票据附加到 DMG。
+
+```sh
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE="LidSleep" ./package.sh
+```
+
+未指定证书时，脚本生成本地签名的测试包。其他 Mac 下载后可能会被 Gatekeeper 拦截。
