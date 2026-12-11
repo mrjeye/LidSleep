@@ -104,7 +104,7 @@ private final class PowerRow {
         spinner.setAccessibilityLabel("正在应用")
         spinner.widthAnchor.constraint(equalToConstant: 16).isActive = true
         spinner.heightAnchor.constraint(equalToConstant: 16).isActive = true
-        toggle.setAccessibilityLabel("\(source.title)时合盖睡眠")
+        toggle.setAccessibilityLabel("\(source.title)时阻止合盖休眠")
         view.alignment = .centerY
         for element in [labels, spacer, spinner, toggle] { view.addArrangedSubview(element) }
     }
@@ -260,12 +260,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         for (source, row) in rows {
             let isCurrent = powerSource == source
-            let saved = preferences[source]
+            let displayed = isCurrent ? enabled : preferences[source]
             row.title.stringValue = source.title + (isCurrent ? "（当前）" : "")
-            row.outcome.stringValue = saved.map { $0 ? "合盖会睡眠" : "合盖不会睡眠" } ?? "暂时无法读取设置"
-            row.toggle.state = saved == true ? .on : .off
-            row.toggle.isEnabled = !isTerminating && saved != nil
+            row.outcome.stringValue = displayed.map { $0 ? "合盖会睡眠" : "合盖不会睡眠" } ?? "暂时无法读取状态"
+            row.toggle.state = displayed.map { $0 ? .off : .on } ?? .mixed
+            row.toggle.isEnabled = !isTerminating && powerSource != nil && displayed != nil
                 && (!isCurrent || (hasAuthorization && applyingSource == nil))
+            row.toggle.toolTip = isCurrent && !hasAuthorization ? "请先点击下方的授权" : "打开时阻止合盖休眠"
             if applyingSource == source || (isCurrent && isAuthorizing) {
                 row.spinner.startAnimation(nil)
             } else {
@@ -294,15 +295,33 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleLidSleep(_ sender: NSSwitch) {
         guard let source = rows.first(where: { $0.value.toggle === sender })?.key else { return }
-        save(sender.state == .on, for: source)
-        observePower()
-        applyCurrentPreference()
+        let desired = sender.state == .off
+        guard !isTerminating, let currentSource = PowerSource.current else {
+            refresh()
+            return
+        }
+        powerSource = currentSource
+        if source == currentSource {
+            applyCurrentPreference(requested: desired)
+        } else {
+            save(desired, for: source)
+            refresh()
+            applyCurrentPreference()
+        }
     }
 
-    private func applyCurrentPreference() {
+    private func applyCurrentPreference(requested: Bool? = nil) {
         guard !isTerminating, hasAuthorization, applyingSource == nil,
-              let source = powerSource, let desired = preferences[source],
-              let current = LidSleep.enabled, current != desired else { return }
+              let source = powerSource, let desired = requested ?? preferences[source],
+              let current = LidSleep.enabled else {
+            refresh()
+            return
+        }
+        guard current != desired else {
+            if requested != nil { save(current, for: source) }
+            refresh()
+            return
+        }
         applyingSource = source
         refresh()
         Task {
@@ -313,20 +332,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                     try? await Task.sleep(for: .milliseconds(100))
                 }
             }
+            let actual = LidSleep.enabled
+            let latestSource = PowerSource.current
+            if requested != nil, let actual {
+                // The live value belongs to this mode only while it is still supplying power.
+                if status == errAuthorizationSuccess && actual == desired {
+                    save(desired, for: source)
+                } else if latestSource == source {
+                    save(actual, for: source)
+                }
+            }
             applyingSource = nil
             if status != errAuthorizationSuccess { hasAuthorization = false }
-            let latestSource = PowerSource.current
             powerSource = latestSource
             refresh()
             guard !isTerminating else { return }
-            if status != errAuthorizationSuccess && status != errAuthorizationCanceled {
+            if status == errAuthorizationCanceled { return }
+            if status != errAuthorizationSuccess {
                 showError("管理员授权或系统命令执行失败（\(status)）。")
-            } else if status == errAuthorizationSuccess {
-                if latestSource != source || preferences[source] != desired {
-                    applyCurrentPreference()
-                } else if LidSleep.enabled != desired {
-                    showError("系统尚未确认新的睡眠状态。")
-                }
+            } else if latestSource != source || (requested == nil && preferences[source] != desired) {
+                applyCurrentPreference()
+            } else if actual != desired {
+                showError("系统尚未确认新的睡眠状态。")
             }
         }
     }
@@ -336,7 +363,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         icon.imageScaling = .scaleProportionallyUpOrDown
         icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        let title = NSTextField(labelWithString: "合盖睡眠")
+        let title = NSTextField(labelWithString: "阻止合盖休眠")
         title.font = .systemFont(ofSize: 15, weight: .semibold)
         let header = NSStackView(views: [icon, title])
         header.alignment = .centerY
