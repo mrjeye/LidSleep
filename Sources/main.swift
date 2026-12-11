@@ -118,6 +118,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hasAuthorization = false
     private var isAuthorizing = false
     private var isTerminating = false
+    private var isRestarting = false
     private var applyingSource: PowerSource?
     private var powerSource: PowerSource?
     private var preferences: [PowerSource: Bool] = [:]
@@ -154,6 +155,22 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             powerNotifications = source
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !isRestarting, !isTerminating, let executable = Bundle.main.executableURL else { return false }
+        isRestarting = true
+        let replacement = Process()
+        replacement.executableURL = executable
+        replacement.arguments = ["--replace-existing"]
+        do {
+            try replacement.run()
+            sender.terminate(nil)
+        } catch {
+            isRestarting = false
+            showError("无法重启 LidSleep：\(error.localizedDescription)")
+        }
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -407,12 +424,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // Keep the lock open for the life of the process, including across copies of the app.
 let lockPath = FileManager.default.temporaryDirectory.appendingPathComponent("local.LidSleep.lock").path
-let instanceLock = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+let instanceLock = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
 guard instanceLock >= 0 else { exit(EXIT_FAILURE) }
-guard flock(instanceLock, LOCK_EX | LOCK_NB) == 0 else {
-    let lockError = errno
-    close(instanceLock)
-    exit(lockError == EWOULDBLOCK ? EXIT_SUCCESS : EXIT_FAILURE)
+if flock(instanceLock, LOCK_EX | LOCK_NB) != 0 {
+    guard errno == EWOULDBLOCK else { exit(EXIT_FAILURE) }
+    if !CommandLine.arguments.contains("--replace-existing") {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        for existing in NSRunningApplication.runningApplications(withBundleIdentifier: "local.LidSleep")
+            where existing.processIdentifier != ownPID {
+            existing.terminate()
+        }
+    }
+
+    let deadline = ProcessInfo.processInfo.systemUptime + 15
+    while flock(instanceLock, LOCK_EX | LOCK_NB) != 0 {
+        guard errno == EWOULDBLOCK, ProcessInfo.processInfo.systemUptime < deadline else {
+            exit(EXIT_FAILURE)
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
 }
 
 let app = NSApplication.shared
