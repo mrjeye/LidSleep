@@ -128,6 +128,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private let rows = Dictionary(uniqueKeysWithValues: PowerSource.allCases.map { ($0, PowerRow(source: $0)) })
     private let statusLabel = NSTextField(labelWithString: "")
     private let lockSwitch = NSSwitch()
+    private let lockStatus = NSTextField(labelWithString: "")
     private let lockPreferenceKey = "lockOnLidClose"
     private var lidClosed: Bool?
     private var lidNotificationPort: IONotificationPortRef?
@@ -218,6 +219,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func setLidLock(_ sender: NSSwitch) {
         defaults.set(sender.state == .on, forKey: lockPreferenceKey)
+        refreshLockStatus()
+    }
+
+    private func refreshLockStatus() {
+        let enabled = defaults.bool(forKey: lockPreferenceKey)
+        lockSwitch.state = enabled && lockSwitch.isEnabled ? .on : .off
+        if lockSwitch.isEnabled {
+            lockStatus.stringValue = enabled ? "合盖后需要解锁" : "合盖锁屏已关闭"
+        } else {
+            lockStatus.stringValue = "此 Mac 暂不支持合盖锁屏"
+        }
     }
 
     @objc private func observePower() {
@@ -400,13 +412,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         lockSwitch.target = self
         lockSwitch.action = #selector(setLidLock(_:))
         lockSwitch.setAccessibilityLabel("合盖锁屏")
-        lockSwitch.state = defaults.bool(forKey: lockPreferenceKey) ? .on : .off
         lockSwitch.isEnabled = lidClosed != nil && CanLockScreen()
-        let lockHeader = NSStackView(views: [lockTitle, lockSpacer, lockSwitch])
+        lockStatus.font = .systemFont(ofSize: 12)
+        lockStatus.textColor = .secondaryLabelColor
+        refreshLockStatus()
+        let lockLabels = NSStackView(views: [lockTitle, lockStatus])
+        lockLabels.orientation = .vertical
+        lockLabels.alignment = .leading
+        lockLabels.spacing = 3
+        let lockHeader = NSStackView(views: [lockLabels, lockSpacer, lockSwitch])
         lockHeader.alignment = .centerY
-        let lockHelp = NSTextField(wrappingLabelWithString: lockSwitch.isEnabled
-            ? "开启后，再开盖需要解锁。若上方设为不休眠，后台任务继续运行。关闭后，是否需要解锁由 macOS 决定。"
-            : "此 Mac 暂不支持通过 LidSleep 主动合盖锁屏。")
+        let lockHelp = NSTextField(wrappingLabelWithString: "阻止休眠时，锁屏后任务继续运行。关闭此开关后，是否需要解锁由 macOS 决定。")
+        lockHelp.isHidden = !lockSwitch.isEnabled
         lockHelp.font = .systemFont(ofSize: 12)
         lockHelp.textColor = .secondaryLabelColor
         let separator = NSBox()
