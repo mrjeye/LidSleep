@@ -85,7 +85,6 @@ private final class StatusSwitch: NSButton {
         super.init(frame: .zero)
         setButtonType(.pushOnPushOff)
         isBordered = false
-        allowsMixedState = true
         setAccessibilityRole(.checkBox)
     }
 
@@ -122,7 +121,6 @@ private final class StatusSwitch: NSButton {
         let knobWidth = track.width * 0.59
         let knobX: CGFloat = switch state {
         case .on: track.maxX - knobWidth - inset
-        case .mixed: track.midX - knobWidth / 2
         default: track.minX + inset
         }
         let knob = NSRect(x: knobX, y: track.minY + inset, width: knobWidth, height: track.height - 2 * inset)
@@ -328,7 +326,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             let displayed = isCurrent ? enabled : preferences[source]
             row.title.stringValue = source.title + (isCurrent ? "（当前）" : "")
             row.outcome.stringValue = displayed.map { $0 ? "合盖会睡眠" : "合盖不会睡眠" } ?? "暂时无法读取状态"
-            row.toggle.state = displayed.map { $0 ? .off : .on } ?? .mixed
+            row.toggle.state = displayed == false ? .on : .off
             row.toggle.isEnabled = !isTerminating && powerSource != nil && displayed != nil
                 && (!isCurrent || (hasAuthorization && applyingSource == nil))
             row.toggle.toolTip = isCurrent && !hasAuthorization ? "请先点击下方的授权" : "打开时阻止合盖休眠"
